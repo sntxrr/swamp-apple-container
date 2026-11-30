@@ -1,0 +1,27 @@
+id: 2833c38a-a347-4c20-897a-60a03e0006cd
+name: worker-up
+description: Run a swamp worker in an Apple container and enroll it with serve.
+jobs:
+  - name: main
+    steps:
+      - name: ensure
+        task:
+          type: behavior
+          behavior: mac # @sntxrr/apple-container
+          methodName: ensure
+          inputs:
+            name: swamp-worker
+            image: swamp-worker:demo
+            init: true
+            volumes:
+              - ${{ env.SWAMP_DEMO_DIR }}/ca:/etc/swamp-ca:ro
+            env:
+              SWAMP_ORCHESTRATOR_URL: wss://192.168.64.1:9090
+              SWAMP_CA_CERT: /etc/swamp-ca/ca.pem
+            # Reach the container through the CLI's environment, never argv,
+            # and are never stored by the extension.
+            secretEnv:
+              SWAMP_WORKER_TOKEN: ${{ vault.get(demo, WORKER_TOKEN) }}
+              SWAMP_SERVER_TOKEN: ${{ vault.get(demo, SERVER_TOKEN) }}
+            settleSeconds: 3
+version: 1
