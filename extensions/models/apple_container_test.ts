@@ -10,7 +10,6 @@ import { z } from "npm:zod@4";
 import {
   canonicalRef,
   createArgs,
-  digestOf,
   imageInstance,
   Interrupted,
   isExecCliError,
@@ -99,8 +98,8 @@ class Cli {
   failDelete = new Set<string>();
   networks = new Set<string>(["default"]);
   networkInUse = new Set<string>();
-  /** Image reference as listed -> digest. */
-  images = new Map<string, string>();
+  /** Image reference as listed -> digest and platforms present. */
+  images = new Map<string, { digest: string; platforms: string[] }>();
   /** Digest the next pull leaves the image at. */
   pullDigest = "sha256:aaa";
   execResult: RunResult = { code: 0, stdout: "ok", stderr: "" };
@@ -162,15 +161,27 @@ class Cli {
         return ok(last);
       case "image list":
         return ok(JSON.stringify(
-          [...this.images].map(([name, digest]) => ({
+          [...this.images].map(([name, i]) => ({
             id: name,
-            configuration: { name, descriptor: { digest } },
-            variants: [],
+            configuration: { name, descriptor: { digest: i.digest } },
+            variants: i.platforms.map((p) => {
+              const [os, architecture] = p.split("/");
+              return { platform: { os, architecture }, size: 1 };
+            }),
           })),
         ));
-      case "image pull":
-        this.images.set(canonicalRef(last), this.pullDigest);
+      case "image pull": {
+        const ref = canonicalRef(last);
+        const platform = args.find((a) => a.startsWith("--platform="))
+          ?.slice(11) ?? "linux/arm64";
+        const had = this.images.get(ref);
+        const platforms = had?.digest === this.pullDigest ? had.platforms : [];
+        this.images.set(ref, {
+          digest: this.pullDigest,
+          platforms: [...new Set([...platforms, platform])],
+        });
         return ok("progress...");
+      }
     }
     if (!this.service) return bad("XPC connection error");
     switch (args[0]) {
@@ -878,18 +889,14 @@ Deno.test("canonicalRef matches how image listings name images", () => {
     "docker.io/library/alpine@sha256:abc",
   );
   assertEquals(
-    digestOf(
-      JSON.stringify([{
-        id: "x",
-        configuration: {
-          name: "docker.io/library/alpine:latest",
-          descriptor: { digest: "sha256:1" },
-        },
-      }]),
-      "alpine",
-    ),
-    "sha256:1",
+    canonicalRef("docker.io/alpine"),
+    "docker.io/library/alpine:latest",
   );
+  assertEquals(
+    canonicalRef("index.docker.io/library/alpine:3"),
+    "docker.io/library/alpine:3",
+  );
+  assertEquals(canonicalRef("docker.io/acme/app:2"), "docker.io/acme/app:2");
 });
 
 Deno.test("pull says whether the image changed", async () => {
@@ -902,6 +909,34 @@ Deno.test("pull says whether the image changed", async () => {
   assertEquals(await action(), ["unchanged", false]);
   cli.pullDigest = "sha256:bbb";
   assertEquals(await action(), ["updated", true]);
+});
+
+Deno.test("pull: a new platform is a change; spellings of one image agree", async () => {
+  const cli = new Cli();
+  const action = async (input: Record<string, unknown>) => {
+    const [w] = await run(cli, "pull", input);
+    return [w.data.action, w.data.changed];
+  };
+  assertEquals(await action({ image: "alpine" }), ["pulled", true]);
+  assertEquals(await action({ image: "docker.io/alpine" }), [
+    "unchanged",
+    false,
+  ]);
+  assertEquals(
+    await action({ image: "alpine", platform: "linux/amd64" }),
+    ["updated", true],
+  );
+});
+
+Deno.test("pull warns but succeeds when the listing does not show the image", async () => {
+  const cli = new Cli();
+  const answer = cli.run;
+  cli.run = async (b, args, opts) =>
+    args[0] === "image" && args[1] === "list"
+      ? { code: 0, stdout: "[]", stderr: "" }
+      : await answer(b, args, opts);
+  const [w] = await run(cli, "pull", { image: "alpine" });
+  assertEquals([w.data.action, w.data.changed], ["pulled", true]);
 });
 
 // --- networks --------------------------------------------------------------------

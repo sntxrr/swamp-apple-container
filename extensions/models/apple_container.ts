@@ -356,25 +356,36 @@ export function parseImages(stdout: string) {
  * `alpine` is `docker.io/library/alpine:latest`.
  */
 export function canonicalRef(image: string): string {
-  const [first, ...rest] = image.split("/");
-  const hasRegistry = rest.length > 0 &&
-    (first.includes(".") || first.includes(":") || first === "localhost");
-  let ref = hasRegistry
-    ? image
-    : rest.length === 0
-    ? `docker.io/library/${image}`
-    : `docker.io/${image}`;
-  const last = ref.slice(ref.lastIndexOf("/") + 1);
-  if (!last.includes(":") && !ref.includes("@")) ref += ":latest";
+  const parts = image.split("/");
+  const hasRegistry = parts.length > 1 &&
+    (/[.:]/.test(parts[0]) || parts[0] === "localhost");
+  if (!hasRegistry) parts.unshift("docker.io");
+  if (parts[0] === "index.docker.io" || parts[0] === "registry-1.docker.io") {
+    parts[0] = "docker.io";
+  }
+  // Docker Hub's official images live under library/.
+  if (parts[0] === "docker.io" && parts.length === 2) {
+    parts.splice(1, 0, "library");
+  }
+  let ref = parts.join("/");
+  const last = parts[parts.length - 1];
+  if (!last.includes(":") && !last.includes("@")) ref += ":latest";
   return ref;
 }
 
-/** Digest of a listed image, matched by reference, or null when absent. */
-export function digestOf(stdout: string, image: string): string | null {
+/**
+ * What a pull can change about a listed image: its digest and the platforms
+ * present locally (a pull for a new platform adds one without moving the
+ * index digest). Null when the image is absent.
+ */
+export function imageState(stdout: string, image: string): string | null {
   const want = canonicalRef(image);
-  return parseImages(stdout).find((i) =>
+  const found = parseImages(stdout).find((i) =>
     i.reference !== null && canonicalRef(i.reference) === want
-  )?.digest ?? null;
+  );
+  if (!found) return null;
+  const platforms = found.platforms.map((p) => p.platform).sort();
+  return `${found.digest ?? ""} ${platforms.join(",")}`;
 }
 
 /** Parse `container volume list --format=json`. */
@@ -1407,7 +1418,7 @@ export const model = {
     },
     pull: {
       description:
-        "Pull an image. Records `unchanged` when the image was already present with the same digest.",
+        "Pull an image. Records `unchanged` when the image was already present with the same digest and platforms.",
       arguments: z.object({
         image: SpecShape.image,
         platform: line.optional(),
@@ -1417,12 +1428,12 @@ export const model = {
         ctx: Context,
       ) => {
         const listing = () => must(ctx, ["image", "list", "--format=json"]);
-        const before = digestOf(await listing(), args.image);
+        const before = imageState(await listing(), args.image);
         const a = ["image", "pull", "--progress=plain"];
         if (args.platform) a.push(`--platform=${args.platform}`);
         // Progress output can be long; only the exit code matters here.
         await must(ctx, [...a, args.image], { slow: true, partial: true });
-        const after = digestOf(await listing(), args.image);
+        const after = imageState(await listing(), args.image);
         if (after === null) {
           // The pull succeeded; only the listing lookup missed. Assume change.
           ctx.logger.warning(

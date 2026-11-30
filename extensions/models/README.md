@@ -42,7 +42,7 @@ swamp model create @sntxrr/apple-container mac \
 | `stop`, `remove` | Both idempotent. `remove` needs `force` if running, `allowUnmanaged` if this model did not create it. |
 | `exec` | Run an argument list in a container and store the output. |
 | `logs`, `stats` | Store recent log lines, or one resource sample. |
-| `pull` | Pull an image. Records `unchanged` when its digest did not change. |
+| `pull` | Pull an image. Records `unchanged` when its digest and platforms did not change. |
 | `ensureVolume`, `removeVolume` | Removing needs `confirm` to repeat the name. |
 | `ensureNetwork`, `removeNetwork` | User-defined networks. |
 | `pruneContainers` | Delete stopped containers. Dry run unless `apply`. A partial prune is recorded, then fails. |
