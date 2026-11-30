@@ -64,6 +64,34 @@ Secret values are compared with the running container in memory, and are not
 hashed or stored. An existing volume or network is matched by name only. Apple's
 CLI has no restart policy; schedule `ensure` instead.
 
+## Example: a swamp serve worker
+
+`ensure` can run a [remote execution
+worker](https://swamp-club.com/manual) for `swamp serve` on a Mac. The worker
+dials home, so pass its tokens as `secretEnv` from a vault:
+
+```yaml
+task:
+  type: behavior
+  behavior: mac
+  methodName: ensure
+  inputs:
+    name: swamp-worker
+    image: swamp-worker:demo # Debian slim + swamp; swamp needs glibc
+    init: true # otherwise swamp is PID 1 and never reaps step processes
+    env:
+      SWAMP_ORCHESTRATOR_URL: wss://192.168.64.1:9090 # the Mac, from a container
+    secretEnv:
+      SWAMP_WORKER_TOKEN: ${{ vault.get(demo, WORKER_TOKEN) }}
+      SWAMP_SERVER_TOKEN: ${{ vault.get(demo, SERVER_TOKEN) }}
+```
+
+The enrollment token binds to a machine id inside the container, so a
+container replaced by `replace: drift` needs a new token. Full demo, with TLS,
+token auth and label placement:
+[demo/remote-worker](https://github.com/sntxrr/swamp-apple-container/tree/main/demo/remote-worker)
+· [video](https://www.youtube.com/watch?v=iwRLGNUK5Vo).
+
 ## What is and is not stored
 
 `container list` and `inspect` print each container's environment and
