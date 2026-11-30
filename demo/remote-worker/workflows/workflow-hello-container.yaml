@@ -1,0 +1,22 @@
+id: 2878aa62-06e6-4f42-bdd7-214c222c0cd8
+name: hello-container
+description: Run one step on a swamp worker inside an Apple container.
+# Placement: serve dispatches every step to a worker with this label.
+labels:
+  runtime: apple-container
+jobs:
+  - name: main
+    steps:
+      - name: whereami
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: whereami
+          methodName: execute
+          inputs:
+            run: >-
+              echo "host: $(hostname)";
+              echo "user: $(id -un)";
+              echo "kernel: $(uname -sr) ($(uname -m))";
+              . /etc/os-release && echo "os: $PRETTY_NAME"
+version: 1

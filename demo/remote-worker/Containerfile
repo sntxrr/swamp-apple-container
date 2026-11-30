@@ -1,0 +1,21 @@
+# A swamp remote execution worker, for Apple's container CLI (linux/arm64).
+# swamp needs glibc, so this is Debian rather than Alpine.
+FROM docker.io/library/debian:trixie-slim
+
+ARG SWAMP_VERSION=stable
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL https://swamp.club/install.sh \
+    | sh -s -- -d /usr/local/bin -V "$SWAMP_VERSION" \
+ && useradd --create-home --uid 10001 worker \
+ && install -d -o worker -g worker /var/lib/swamp-worker
+
+USER worker
+WORKDIR /home/worker
+
+# The orchestrator URL and enrollment token come from the environment
+# (SWAMP_ORCHESTRATOR_URL, SWAMP_WORKER_TOKEN), never from argv.
+ENV SWAMP_WORKER_CACHE_DIR=/var/lib/swamp-worker
+ENTRYPOINT ["swamp", "worker", "connect"]
