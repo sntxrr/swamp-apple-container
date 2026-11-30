@@ -1004,10 +1004,10 @@ export const model = {
   type: "@sntxrr/apple-container",
   description:
     "Manage containers on this Mac with Apple's container CLI: inventory, desired-state containers, volumes, networks, exec, logs, stats and the service. Stores no environment, arguments or label values.",
-  version: "2026.11.30.1",
+  version: "2026.11.30.2",
   upgrades: [
     {
-      toVersion: "2026.11.30.1",
+      toVersion: "2026.11.30.2",
       description:
         "No global argument changes: output is streamed and capped, pull reports unchanged images, prune records failures.",
       upgradeAttributes: (old: Record<string, unknown>) => old,
