@@ -42,10 +42,10 @@ swamp model create @sntxrr/apple-container mac \
 | `stop`, `remove` | Both idempotent. `remove` needs `force` if running, `allowUnmanaged` if this model did not create it. |
 | `exec` | Run an argument list in a container and store the output. |
 | `logs`, `stats` | Store recent log lines, or one resource sample. |
-| `pull` | Pull an image. |
+| `pull` | Pull an image. Records `unchanged` when its digest did not change. |
 | `ensureVolume`, `removeVolume` | Removing needs `confirm` to repeat the name. |
 | `ensureNetwork`, `removeNetwork` | User-defined networks. |
-| `pruneContainers` | Delete stopped containers. Dry run unless `apply`. |
+| `pruneContainers` | Delete stopped containers. Dry run unless `apply`. A partial prune is recorded, then fails. |
 
 ## How `ensure` decides
 
@@ -80,8 +80,9 @@ task:
     image: swamp-worker:demo # Debian slim + swamp; swamp needs glibc
     init: true # otherwise swamp is PID 1 and never reaps step processes
     env:
-      # 192.168.64.1: the Mac, on Apple container's default network
-      SWAMP_ORCHESTRATOR_URL: wss://192.168.64.1:9090
+      # The Mac as containers see it: the first address of the default
+      # network's subnet, as `container network list` prints it.
+      SWAMP_ORCHESTRATOR_URL: wss://<host-address>:9090
     secretEnv:
       SWAMP_WORKER_TOKEN: ${{ vault.get(demo, WORKER_TOKEN) }}
       SWAMP_SERVER_TOKEN: ${{ vault.get(demo, SERVER_TOKEN) }}
@@ -102,7 +103,9 @@ arguments. This model stores neither, nor label values or host mount paths.
 of its argv, and are redacted from captured output and errors. The container
 itself still holds them: anyone who can run `container inspect` can read them.
 
-`exec` and `logs` store what the container prints, for 7 days. A failed `exec`
+`exec` and `logs` store what the container prints, for 7 days, up to 64 KiB;
+`truncated` says when more was printed. The CLI's output is read up to 16 MiB
+per stream; a listing larger than that fails rather than being cut. A failed `exec`
 stores nothing unless `allowFailure` is set; its output is in the error.
 
 On timeout, `exec` sends SIGTERM to the command. Each command also gets a
