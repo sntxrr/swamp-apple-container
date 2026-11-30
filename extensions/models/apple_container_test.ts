@@ -8,6 +8,7 @@ import {
 } from "jsr:@std/assert@1";
 import { z } from "npm:zod@4";
 import {
+  canonicalRef,
   createArgs,
   imageInstance,
   Interrupted,
@@ -18,6 +19,7 @@ import {
   parseDiskUsage,
   parseImages,
   parseStatus,
+  readCapped,
   redact,
   type RunOptions,
   type RunResult,
@@ -94,6 +96,12 @@ class Cli {
   crashOnStart = false;
   logText = "line\n";
   failDelete = new Set<string>();
+  networks = new Set<string>(["default"]);
+  networkInUse = new Set<string>();
+  /** Image reference as listed -> digest and platforms present. */
+  images = new Map<string, { digest: string; platforms: string[] }>();
+  /** Digest the next pull leaves the image at. */
+  pullDigest = "sha256:aaa";
   execResult: RunResult = { code: 0, stdout: "ok", stderr: "" };
 
   run = (_b: string, args: string[], opts: RunOptions): Promise<RunResult> => {
@@ -137,8 +145,43 @@ class Cli {
         this.volumes.delete(last);
         return ok();
       case "network list":
+        return ok(JSON.stringify(
+          [...this.networks].map((id) => ({
+            id,
+            configuration: { mode: "nat" },
+            status: { ipv4Subnet: "192.0.2.0/24" },
+          })),
+        ));
+      case "network create":
+        this.networks.add(last);
+        return ok(last);
+      case "network delete":
+        if (this.networkInUse.has(last)) return bad("network is in use");
+        this.networks.delete(last);
+        return ok(last);
       case "image list":
-        return ok("[]");
+        return ok(JSON.stringify(
+          [...this.images].map(([name, i]) => ({
+            id: name,
+            configuration: { name, descriptor: { digest: i.digest } },
+            variants: i.platforms.map((p) => {
+              const [os, architecture] = p.split("/");
+              return { platform: { os, architecture }, size: 1 };
+            }),
+          })),
+        ));
+      case "image pull": {
+        const ref = canonicalRef(last);
+        const platform = args.find((a) => a.startsWith("--platform="))
+          ?.slice(11) ?? "linux/arm64";
+        const had = this.images.get(ref);
+        const platforms = had?.digest === this.pullDigest ? had.platforms : [];
+        this.images.set(ref, {
+          digest: this.pullDigest,
+          platforms: [...new Set([...platforms, platform])],
+        });
+        return ok("progress...");
+      }
     }
     if (!this.service) return bad("XPC connection error");
     switch (args[0]) {
@@ -199,15 +242,15 @@ async function run(
   cli: Cli,
   method: keyof typeof model.methods,
   input: Record<string, unknown> = {},
+  written: Written[] = [],
 ): Promise<Written[]> {
-  const written: Written[] = [];
   const restore = setRunner(cli.run);
   try {
     const m = model.methods[method];
     const args = (m.arguments as z.ZodType).parse(input);
     const ctx = {
       globalArgs: model.globalArguments.parse({}),
-      logger: { info: () => {} },
+      logger: { info: () => {}, warning: () => {} },
       writeResource: (
         spec: string,
         instance: string,
@@ -775,4 +818,162 @@ Deno.test({
       assertEquals(await exit(args), 1, args.join(" "));
     }
   },
+});
+
+// --- bounded output ----------------------------------------------------------
+
+function streamOf(...parts: string[]): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  return new ReadableStream({
+    start(c) {
+      for (const p of parts) c.enqueue(enc.encode(p));
+      c.close();
+    },
+  });
+}
+
+Deno.test("readCapped keeps the end of a long stream and says so", async () => {
+  assertEquals(await readCapped(streamOf("abc", "def"), 10), {
+    text: "abcdef",
+    truncated: false,
+  });
+  assertEquals(await readCapped(streamOf("abc", "def", "ghij"), 5), {
+    text: "fghij",
+    truncated: true,
+  });
+});
+
+Deno.test("spawnRunner reports untruncated output from a real process", async () => {
+  const r = await spawnRunner("/bin/echo", ["hello"], { timeoutMs: 10_000 });
+  assertEquals(r, { code: 0, stdout: "hello\n", stderr: "", truncated: false });
+});
+
+/** A CLI whose answers to the given verbs come back cut. */
+function cutting(verbs: string[]): Cli {
+  const cli = new Cli();
+  const answer = cli.run;
+  cli.run = async (b, args, opts) => ({
+    ...await answer(b, args, opts),
+    truncated: verbs.includes(args[0]),
+  });
+  return cli;
+}
+
+Deno.test("a cut JSON listing is refused, not parsed", async () => {
+  await assertRejects(
+    () => run(cutting(["list"]), "sync"),
+    Error,
+    "refusing to use cut output",
+  );
+});
+
+Deno.test("logs and exec report output the runner cut", async () => {
+  const cli = cutting(["logs", "exec"]);
+  await run(cli, "ensure", SPEC);
+  const [logs] = await run(cli, "logs", { name: "web" });
+  assertEquals(logs.data.truncated, true);
+  const [exec] = await run(cli, "exec", { name: "web", command: ["true"] });
+  assertEquals(exec.data.truncated, true);
+});
+
+// --- pull ----------------------------------------------------------------------
+
+Deno.test("canonicalRef matches how image listings name images", () => {
+  assertEquals(canonicalRef("alpine"), "docker.io/library/alpine:latest");
+  assertEquals(canonicalRef("alpine:3.20"), "docker.io/library/alpine:3.20");
+  assertEquals(canonicalRef("acme/app"), "docker.io/acme/app:latest");
+  assertEquals(canonicalRef("ghcr.io/acme/app:1"), "ghcr.io/acme/app:1");
+  assertEquals(canonicalRef("localhost:5000/app"), "localhost:5000/app:latest");
+  assertEquals(
+    canonicalRef("alpine@sha256:abc"),
+    "docker.io/library/alpine@sha256:abc",
+  );
+  assertEquals(
+    canonicalRef("docker.io/alpine"),
+    "docker.io/library/alpine:latest",
+  );
+  assertEquals(
+    canonicalRef("index.docker.io/library/alpine:3"),
+    "docker.io/library/alpine:3",
+  );
+  assertEquals(canonicalRef("docker.io/acme/app:2"), "docker.io/acme/app:2");
+});
+
+Deno.test("pull says whether the image changed", async () => {
+  const cli = new Cli();
+  const action = async () => {
+    const [w] = await run(cli, "pull", { image: "alpine:3.20" });
+    return [w.data.action, w.data.changed];
+  };
+  assertEquals(await action(), ["pulled", true]);
+  assertEquals(await action(), ["unchanged", false]);
+  cli.pullDigest = "sha256:bbb";
+  assertEquals(await action(), ["updated", true]);
+});
+
+Deno.test("pull: a new platform is a change; spellings of one image agree", async () => {
+  const cli = new Cli();
+  const action = async (input: Record<string, unknown>) => {
+    const [w] = await run(cli, "pull", input);
+    return [w.data.action, w.data.changed];
+  };
+  assertEquals(await action({ image: "alpine" }), ["pulled", true]);
+  assertEquals(await action({ image: "docker.io/alpine" }), [
+    "unchanged",
+    false,
+  ]);
+  assertEquals(
+    await action({ image: "alpine", platform: "linux/amd64" }),
+    ["updated", true],
+  );
+});
+
+Deno.test("pull warns but succeeds when the listing does not show the image", async () => {
+  const cli = new Cli();
+  const answer = cli.run;
+  cli.run = async (b, args, opts) =>
+    args[0] === "image" && args[1] === "list"
+      ? { code: 0, stdout: "[]", stderr: "" }
+      : await answer(b, args, opts);
+  const [w] = await run(cli, "pull", { image: "alpine" });
+  assertEquals([w.data.action, w.data.changed], ["pulled", true]);
+});
+
+// --- networks --------------------------------------------------------------------
+
+Deno.test("networks: create once, remove once, refuse one in use", async () => {
+  const cli = new Cli();
+  const act = async (method: "ensureNetwork" | "removeNetwork") => {
+    const [w] = await run(cli, method, { name: "backend" });
+    return [w.data.action, w.data.changed];
+  };
+  assertEquals(await act("ensureNetwork"), ["created", true]);
+  assertEquals(await act("ensureNetwork"), ["unchanged", false]);
+  assertEquals(cli.calls.filter((c) => c.args[1] === "create").length, 1);
+  cli.networkInUse.add("backend");
+  await assertRejects(() => act("removeNetwork"), Error, "in use");
+  cli.networkInUse.clear();
+  assertEquals(await act("removeNetwork"), ["removed", true]);
+  assertEquals(await act("removeNetwork"), ["absent", false]);
+});
+
+// --- prune -----------------------------------------------------------------------
+
+Deno.test("a partial prune is recorded before it fails", async () => {
+  const cli = new Cli();
+  cli.containers.set("old", { state: "stopped", hash: "h" });
+  cli.failDelete.add("old");
+  cli.containers.set("gone", { state: "stopped", hash: "h" });
+  const written: Written[] = [];
+  await assertRejects(
+    () => run(cli, "pruneContainers", { apply: true }, written),
+    Error,
+    "could not delete old",
+  );
+  assertEquals(written.length, 1);
+  assertEquals(written[0].data.deleted, ["gone"]);
+  assertEquals(
+    (written[0].data.failed as { id: string }[]).map((f) => f.id),
+    ["old"],
+  );
 });

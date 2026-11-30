@@ -48,6 +48,42 @@ export interface RunResult {
   code: number;
   stdout: string;
   stderr: string;
+  /** Set when a stream exceeded RUN_OUTPUT_CAP and only its end was kept. */
+  truncated?: boolean;
+}
+
+/** Most bytes kept from each stream of one CLI call; the rest is dropped. */
+export const RUN_OUTPUT_CAP = 16 * 1024 * 1024;
+
+/** Read a stream to its end, keeping at most `cap` bytes from its end. */
+export async function readCapped(
+  stream: ReadableStream<Uint8Array>,
+  cap: number = RUN_OUTPUT_CAP,
+): Promise<{ text: string; truncated: boolean }> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let truncated = false;
+  for await (const chunk of stream) {
+    chunks.push(chunk);
+    size += chunk.length;
+    while (size > cap) {
+      truncated = true;
+      const over = size - cap;
+      if (chunks[0].length <= over) {
+        size -= chunks.shift()!.length;
+      } else {
+        chunks[0] = chunks[0].subarray(over);
+        size -= over;
+      }
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.length;
+  }
+  return { text: new TextDecoder().decode(bytes), truncated };
 }
 
 /** Options for one CLI invocation. */
@@ -80,7 +116,9 @@ const KILL_GRACE_MS = 5_000;
 
 /**
  * Run the real CLI. No shell is involved. On timeout or cancellation it gets
- * SIGTERM, which it forwards to the command it runs, then SIGKILL.
+ * SIGTERM, which it forwards to the command it runs, then SIGKILL. Output is
+ * streamed and capped, so a command that prints without end cannot exhaust
+ * memory.
  */
 export const spawnRunner: Runner = async (binary, args, opts) => {
   opts.signal?.throwIfAborted();
@@ -129,12 +167,17 @@ export const spawnRunner: Runner = async (binary, args, opts) => {
   const onAbort = () => interrupt("was cancelled");
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    const out = await child.output();
+    const [out, err, status] = await Promise.all([
+      readCapped(child.stdout),
+      readCapped(child.stderr),
+      child.status,
+    ]);
     if (why) throw new Interrupted(`container ${args[0]} ${why}`, !killed);
     return {
-      code: out.code,
-      stdout: new TextDecoder().decode(out.stdout),
-      stderr: new TextDecoder().decode(out.stderr),
+      code: status.code,
+      stdout: out.text,
+      stderr: err.text,
+      truncated: out.truncated || err.truncated,
     };
   } finally {
     clearTimeout(timer);
@@ -306,6 +349,43 @@ export function parseImages(stdout: string) {
       }),
     };
   });
+}
+
+/**
+ * The fully qualified form of an image reference, as image listings show it:
+ * `alpine` is `docker.io/library/alpine:latest`.
+ */
+export function canonicalRef(image: string): string {
+  const parts = image.split("/");
+  const hasRegistry = parts.length > 1 &&
+    (/[.:]/.test(parts[0]) || parts[0] === "localhost");
+  if (!hasRegistry) parts.unshift("docker.io");
+  if (parts[0] === "index.docker.io" || parts[0] === "registry-1.docker.io") {
+    parts[0] = "docker.io";
+  }
+  // Docker Hub's official images live under library/.
+  if (parts[0] === "docker.io" && parts.length === 2) {
+    parts.splice(1, 0, "library");
+  }
+  let ref = parts.join("/");
+  const last = parts[parts.length - 1];
+  if (!last.includes(":") && !last.includes("@")) ref += ":latest";
+  return ref;
+}
+
+/**
+ * What a pull can change about a listed image: its digest and the platforms
+ * present locally (a pull for a new platform adds one without moving the
+ * index digest). Null when the image is absent.
+ */
+export function imageState(stdout: string, image: string): string | null {
+  const want = canonicalRef(image);
+  const found = parseImages(stdout).find((i) =>
+    i.reference !== null && canonicalRef(i.reference) === want
+  );
+  if (!found) return null;
+  const platforms = found.platforms.map((p) => p.platform).sort();
+  return `${found.digest ?? ""} ${platforms.join(",")}`;
 }
 
 /** Parse `container volume list --format=json`. */
@@ -539,7 +619,10 @@ type GlobalArgs = z.infer<typeof GlobalArgsSchema>;
 interface Context {
   globalArgs: GlobalArgs;
   signal?: AbortSignal;
-  logger: { info: (msg: string, meta?: Record<string, unknown>) => void };
+  logger: {
+    info: (msg: string, meta?: Record<string, unknown>) => void;
+    warning: (msg: string, meta?: Record<string, unknown>) => void;
+  };
   writeResource: (
     spec: string,
     instance: string,
@@ -550,6 +633,8 @@ interface Context {
 interface CallOptions {
   secrets?: Record<string, string>;
   slow?: boolean;
+  /** Accept output cut at RUN_OUTPUT_CAP instead of failing. */
+  partial?: boolean;
 }
 
 function raw(ctx: Context, args: string[], o: CallOptions = {}) {
@@ -561,12 +646,14 @@ function raw(ctx: Context, args: string[], o: CallOptions = {}) {
   });
 }
 
+/** Run the CLI (or check a result already run) and return stdout, or throw. */
 async function must(
   ctx: Context,
   args: string[],
   o: CallOptions = {},
+  ran?: RunResult,
 ): Promise<string> {
-  const r = await raw(ctx, args, o);
+  const r = ran ?? await raw(ctx, args, o);
   if (r.code !== 0) {
     const verb = args.slice(0, 2).filter((a) => !a.startsWith("-")).join(" ");
     const detail = redact(
@@ -574,6 +661,13 @@ async function must(
       Object.values(o.secrets ?? {}),
     ).slice(-600);
     throw new Error(`container ${verb} failed (exit ${r.code}): ${detail}`);
+  }
+  if (r.truncated && !o.partial) {
+    // A cut JSON listing would parse as garbage or not at all; say why.
+    const verb = args.slice(0, 2).filter((a) => !a.startsWith("-")).join(" ");
+    throw new Error(
+      `container ${verb} printed more than ${RUN_OUTPUT_CAP} bytes; refusing to use cut output`,
+    );
   }
   return r.stdout;
 }
@@ -814,6 +908,10 @@ const PruneSchema = z.object({
   dryRun: z.boolean(),
   candidates: z.array(z.string()),
   deleted: z.array(z.string()),
+  /** Candidates a delete was attempted on and that failed, with why. */
+  failed: z.array(z.object({ id: z.string(), error: z.string() })).default(
+    [],
+  ),
   timestamp: z.string(),
 });
 
@@ -906,7 +1004,15 @@ export const model = {
   type: "@sntxrr/apple-container",
   description:
     "Manage containers on this Mac with Apple's container CLI: inventory, desired-state containers, volumes, networks, exec, logs, stats and the service. Stores no environment, arguments or label values.",
-  version: "2026.11.24.1",
+  version: "2026.11.30.1",
+  upgrades: [
+    {
+      toVersion: "2026.11.30.1",
+      description:
+        "No global argument changes: output is streamed and capped, pull reports unchanged images, prune records failures.",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+  ],
   globalArguments: GlobalArgsSchema,
   checks: {
     "container-cli-runs": {
@@ -1254,7 +1360,7 @@ export const model = {
           exitCode: r.code,
           stdout: out.text,
           stderr: err.text,
-          truncated: out.truncated || err.truncated,
+          truncated: out.truncated || err.truncated || r.truncated === true,
           timestamp: now(),
         });
       }),
@@ -1274,9 +1380,11 @@ export const model = {
         const a = ["logs", "-n", String(args.lines + 1)];
         if (args.boot) a.push("--boot");
         a.push(args.name);
-        const kept = (await must(ctx, a)).split("\n");
+        const r = await raw(ctx, a);
+        const stdout = await must(ctx, a, { partial: true }, r);
+        const kept = stdout.split("\n");
         if (kept[kept.length - 1] === "") kept.pop();
-        const cut = kept.length > args.lines;
+        const cut = kept.length > args.lines || r.truncated === true;
         const out = tail(kept.slice(-args.lines).join("\n"));
         await ctx.writeResource("output", `logs-${args.name}`, {
           name: args.name,
@@ -1309,7 +1417,8 @@ export const model = {
       ),
     },
     pull: {
-      description: "Pull an image.",
+      description:
+        "Pull an image. Records `unchanged` when the image was already present with the same digest and platforms.",
       arguments: z.object({
         image: SpecShape.image,
         platform: line.optional(),
@@ -1318,15 +1427,31 @@ export const model = {
         args: { image: string; platform?: string },
         ctx: Context,
       ) => {
+        const listing = () => must(ctx, ["image", "list", "--format=json"]);
+        const before = imageState(await listing(), args.image);
         const a = ["image", "pull", "--progress=plain"];
         if (args.platform) a.push(`--platform=${args.platform}`);
-        await must(ctx, [...a, args.image], { slow: true });
+        // Progress output can be long; only the exit code matters here.
+        await must(ctx, [...a, args.image], { slow: true, partial: true });
+        const after = imageState(await listing(), args.image);
+        if (after === null) {
+          // The pull succeeded; only the listing lookup missed. Assume change.
+          ctx.logger.warning(
+            "{image} pulled but not found in the image list by reference",
+            { image: args.image },
+          );
+        }
+        const action = before === null || after === null
+          ? "pulled"
+          : before === after
+          ? "unchanged"
+          : "updated";
         await record(
           ctx,
           "image",
           await imageInstance(args.image),
-          "pulled",
-          true,
+          action,
+          action !== "unchanged",
         );
       }),
     },
@@ -1479,6 +1604,14 @@ export const model = {
             });
           }
         }
+        // Recorded before failing, so a partial prune is in the data too.
+        await ctx.writeResource("prune", "containers", {
+          dryRun: !args.apply,
+          candidates,
+          deleted,
+          failed,
+          timestamp: now(),
+        });
         if (failed.length) {
           throw new Error(
             `deleted [${deleted.join(", ")}]; could not delete ${
@@ -1486,12 +1619,6 @@ export const model = {
             }`,
           );
         }
-        await ctx.writeResource("prune", "containers", {
-          dryRun: !args.apply,
-          candidates,
-          deleted,
-          timestamp: now(),
-        });
       }),
     },
   },
