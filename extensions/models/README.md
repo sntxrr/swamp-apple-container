@@ -80,7 +80,8 @@ task:
     image: swamp-worker:demo # Debian slim + swamp; swamp needs glibc
     init: true # otherwise swamp is PID 1 and never reaps step processes
     env:
-      SWAMP_ORCHESTRATOR_URL: wss://192.168.64.1:9090 # the Mac, from a container
+      # 192.168.64.1: the Mac, on Apple container's default network
+      SWAMP_ORCHESTRATOR_URL: wss://192.168.64.1:9090
     secretEnv:
       SWAMP_WORKER_TOKEN: ${{ vault.get(demo, WORKER_TOKEN) }}
       SWAMP_SERVER_TOKEN: ${{ vault.get(demo, SERVER_TOKEN) }}
